@@ -1,8 +1,9 @@
 // Collision, ray casts and cell-based destruction. No DOM or three.js here, so the host simulation can run anywhere.
-import { buildMap, BOUNDS, W, D, LV, ROOF, STAIRS } from './map.js';
+import { buildMap, BOUNDS, LV, NL, STAIRS, FACADES, insideXZ } from './map.js';
 import { EYE, HGT, STAND, CROUCH, PRONE } from './data.js';
 const CS = 2, GX = Math.ceil((BOUNDS.x1 - BOUNDS.x0 + 4) / CS), GZ = Math.ceil((BOUNDS.z1 - BOUNDS.z0 + 4) / CS), OX = BOUNDS.x0 - 2, OZ = BOUNDS.z0 - 2;
 export const EMPTY = 0, SOLID = 1, STUD = 2, GLASS = 3, METAL = 4;
+export const WEAR = { soft: 100, barr: 62, floor: 240 }, PORT = { a: .7, b: .41 };
 export const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
 export const wrap = a => { a = (a + Math.PI) % (Math.PI * 2); if (a < 0) a += Math.PI * 2; return a - Math.PI; };
 export const dirOf = (yaw, pitch) => { const c = Math.cos(pitch); return [-Math.sin(yaw) * c, Math.sin(pitch), -Math.cos(yaw) * c]; };
@@ -19,13 +20,13 @@ export class World {
       else if (p.axis === 'z') Object.assign(p, { z0: p.c - h, z1: p.c + h, y0: p.v0, y1: p.v1, x0: p.u0, x1: p.u1 });
       else Object.assign(p, { y0: p.c - h, y1: p.c + h, x0: p.u0, x1: p.u1, z0: p.v0, z1: p.v1 });
       p.nu = Math.max(1, Math.round((p.u1 - p.u0) / p.cell)); p.nv = Math.max(1, Math.round((p.v1 - p.v0) / p.cell)); p.cu = (p.u1 - p.u0) / p.nu; p.cv = (p.v1 - p.v0) / p.nv;
-      p.m = new Uint8Array(p.nu * p.nv); this.insert(p, 'p');
+      p.m = new Uint8Array(p.nu * p.nv); p.d = new Uint8Array(p.nu * p.nv); this.insert(p, 'p');
     }
     this.reset();
   }
   reset() { for (const p of this.panels) { p.reinf = 0; p.hot = 0; p.hp = 3; this.fill(p, p.empty ? EMPTY : SOLID); } for (const b of this.boxes.filter(b => b.dyn)) this.removeBox(b.id); }
   fill(p, v) {
-    p.m.fill(v); p.up = v !== EMPTY; p.hp = 3;
+    p.m.fill(v); p.d.fill(0); p.up = v !== EMPTY; p.hp = 3; p.cr = null; p.clr = 0; p.gs = 0;
     if (v === SOLID && p.kind === 'soft') for (let i = 0; i < p.nu; i++) if (i % 6 === 0) for (let j = 0; j < p.nv; j++) p.m[j * p.nu + i] = STUD;
     if (v === SOLID && p.kind === 'floor') for (let i = 0; i < p.nu; i++) if (i % 3 === 0) for (let j = 0; j < p.nv; j++) p.m[j * p.nu + i] = STUD;
     p.touched = 0; this.onPanel && this.onPanel(p);
@@ -53,7 +54,7 @@ export class World {
     });
   }
   bodyFree(x, y, z, h, r = .28) { return !this.blocked(x - r, y + .02, z - r, x + r, y + h, z + r); }
-  // nearest hit. skip: Set of objects to ignore. sight: glass does not stop it
+  // nearest hit. skip: Set of objects to ignore. sight: one-way glass is clear from its owner's side until it is cracked through
   ray(ox, oy, oz, dx, dy, dz, max, { skip, sight } = {}) {
     let best = null, bt = max; const st = ++this.stamp, ix = 1 / (dx || 1e-9), iy = 1 / (dy || 1e-9), iz = 1 / (dz || 1e-9);
     const test = (o, isP) => {
@@ -64,7 +65,7 @@ export class World {
       if (t1 < Math.max(t0, 0) || t0 >= bt) return;
       if (isP) {
         let hit = -1, cell = 0; const s = Math.max(t0, 0);
-        for (const k of [.02, .5, .98]) { const t = s + (t1 - s) * k, [u, v] = this.uv(o, ox + dx * t, oy + dy * t, oz + dz * t), c = this.cellAt(o, u, v); if (c && !(sight && c === GLASS)) { hit = k < .1 ? s : t; cell = c; break; } }
+        for (const k of [.02, .5, .98]) { const t = s + (t1 - s) * k, [u, v] = this.uv(o, ox + dx * t, oy + dy * t, oz + dz * t), c = this.cellAt(o, u, v); if (c && !(sight && c === GLASS && o.clr < 3 && (o.axis === 'x' ? dx : dz) * o.gs < 0)) { hit = k < .1 ? s : t; cell = c; break; } }
         if (hit < 0 || hit >= bt) return; bt = hit; best = { t: hit, o, panel: o, cell, ax, t1 };
       } else { if (t0 < 0) { t0 = 0; } bt = t0; best = { t: t0, o, box: o, ax, t1 }; }
     };
@@ -78,9 +79,18 @@ export class World {
     return best;
   }
   los(a, b, sight = true) { const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z, d = Math.hypot(dx, dy, dz); if (d < .05) return true; return !this.ray(a.x, a.y, a.z, dx / d, dy / d, dz / d, d - .05, { sight }); }
-  // Remove cells within radius r of (u,v). power 1 bullets, 2 explosives/ram, 3 hard breach. Deterministic so peers stay in sync.
+  // Bullets only wear a surface down. A cell opens after repeated hits, so one round leaves a mark and not a window.
+  wear(p, u, v, r, amt) {
+    if (!p.up || p.reinf || p.kind === 'hatch') return 0; const lim = WEAR[p.kind], ci = Math.floor((u - p.u0) / p.cu), cj = Math.floor((v - p.v0) / p.cv); let n = 0, st = 0;
+    for (let j = Math.max(0, cj - 1); j <= Math.min(p.nv - 1, cj + 1); j++) for (let i = Math.max(0, ci - 1); i <= Math.min(p.nu - 1, ci + 1); i++) {
+      const k = j * p.nu + i, c = p.m[k]; if (!c || c === GLASS || (c === STUD && p.kind === 'floor')) continue; const home = i === ci && j === cj, was = p.d[k], q = Math.min(255, was + Math.round((home ? amt : amt * .4) * (c === STUD ? .3 : 1))); p.d[k] = q;
+      if (q >= lim) { p.m[k] = EMPTY; n++; } else if (was < lim * .45 && q >= lim * .45) st = 1;
+    }
+    if (n) { p.touched = 1; if (!p.m.some(c => c)) p.up = false; } if (n || st) this.onPanel && this.onPanel(p); return n;
+  }
+  // Remove cells within radius r of (u,v). power 1 bullets (wear), 1.5 fists, 2 explosives/ram, 3 hard breach. Deterministic so peers stay in sync.
   carve(p, u, v, r, power, square) {
-    if (!p.up) return 0; if (p.reinf && power < 3) return 0;
+    if (power === 1) return this.wear(p, u, v, r, square || 25); if (!p.up) return 0; if (p.reinf && power < 3) return 0;
     if (p.kind === 'hatch') { if (power < 2) return 0; this.fill(p, EMPTY); return 99; }
     let n = 0; const i0 = clamp(Math.floor((u - r - p.u0) / p.cu), 0, p.nu - 1), i1 = clamp(Math.floor((u + r - p.u0) / p.cu), 0, p.nu - 1), j0 = clamp(Math.floor((v - r - p.v0) / p.cv), 0, p.nv - 1), j1 = clamp(Math.floor((v + r - p.v0) / p.cv), 0, p.nv - 1);
     const home = clamp(Math.floor((v - p.v0) / p.cv), 0, p.nv - 1) * p.nu + clamp(Math.floor((u - p.u0) / p.cu), 0, p.nu - 1);
@@ -92,7 +102,9 @@ export class World {
     if (n) { p.touched = 1; if (p.kind === 'barr' && power > 1) { let left = 0; for (const c of p.m) if (c) left++; if (left < p.m.length * .35) p.m.fill(EMPTY); } if (!p.m.some(c => c)) p.up = false; this.onPanel && this.onPanel(p); }
     return n;
   }
-  glass(p, u, v) { const a = .32, b = .22; for (let j = 0; j < p.nv; j++) for (let i = 0; i < p.nu; i++) { const du = Math.abs(p.u0 + (i + .5) * p.cu - u), dv = Math.abs(p.v0 + (j + .5) * p.cv - v); if (du < a && dv < b) p.m[j * p.nu + i] = GLASS; } p.up = true; this.onPanel && this.onPanel(p); }
+  glass(p, u, v, side) { for (let j = 0; j < p.nv; j++) for (let i = 0; i < p.nu; i++) { const du = Math.abs(p.u0 + (i + .5) * p.cu - u), dv = Math.abs(p.v0 + (j + .5) * p.cv - v); if (du < PORT.a && dv < PORT.b) p.m[j * p.nu + i] = GLASS; } p.up = true; p.gs = side; p.gu = u; p.gv = v; p.cr = []; p.clr = 0; this.onPanel && this.onPanel(p); }
+  crack(p, u, v, k) { if (!p.cr) return; p.cr.push([u, v, k]); if (p.cr.length > 40) p.cr.shift(); p.clr += k; this.onCrack && this.onCrack(p); }
+  unglass(p) { for (let k = 0; k < p.m.length; k++) if (p.m[k] === GLASS) p.m[k] = EMPTY; p.touched = 1; p.cr = null; p.clr = 0; this.onPanel && this.onPanel(p); }
   // Sphere of destruction through every panel it touches
   blastPanels(x, y, z, r, power, out) { const q = { x0: x - r, x1: x + r, z0: z - r, z1: z + r }, seen = new Set(); this.eachCell(q, c => { for (const p of c.p) { if (seen.has(p) || !p.up) continue; seen.add(p); const [u, v] = this.uv(p, x, y, z), d = Math.abs((p.axis === 'x' ? x : p.axis === 'z' ? z : y) - p.c); if (d < r && u > p.u0 - r && u < p.u1 + r && v > p.v0 - r && v < p.v1 + r) out.push([p.id, +u.toFixed(2), +v.toFixed(2), +Math.sqrt(r * r - d * d).toFixed(2), power]); } }); }
 }
@@ -137,35 +149,41 @@ export function tryVault(w, p) {
   return false;
 }
 function startVault(p, x, y, z, lift, d) { p.vault = { x0: p.x, y0: p.y, z0: p.z, x1: x, y1: y, z1: z, t: 0, d, lift }; if (p.stance === STAND) p.stance = CROUCH; }
-// rappel sides: 0 z=0 (north), 1 z=D (south), 2 x=0 (west), 3 x=W (east)
-const SIDE = [[0, -1], [0, 1], [-1, 0], [1, 0]], OFF = .55;
-export function rappelSide(p) { const m = 1.3, inX = p.x > .4 && p.x < W - .4, inZ = p.z > .4 && p.z < D - .4; if (inX && p.z < 0 && p.z > -m) return 0; if (inX && p.z > D && p.z < D + m) return 1; if (inZ && p.x < 0 && p.x > -m) return 2; if (inZ && p.x > W && p.x < W + m) return 3; if (p.y > ROOF - .2) { if (inX && p.z < .75) return 0; if (inX && p.z > D - .75) return 1; if (inZ && p.x < .75) return 2; if (inZ && p.x > W - .75) return 3; } return -1; }
-export function startRappel(w, p) { const s = rappelSide(p); if (s < 0) return false; p.rappel = { s }; p.stance = 0; p.lean = 0; const roof = p.y > ROOF - .5; if (s < 2) p.z = s ? D + OFF : -OFF; else p.x = s === 3 ? W + OFF : -OFF; p.y = roof ? ROOF - .9 : Math.max(p.y, .5); p.vx = p.vy = p.vz = 0; return true; }
-function moveRappel(w, p, i, dt) {
-  const s = p.rappel.s, [nx, nz] = SIDE[s], sp = i.sprint ? 3 : 1.9; p.h += (EYE[1] - p.h) * Math.min(1, dt * 8); p.lean += ((i.lean || 0) - p.lean) * Math.min(1, dt * 9); p.sprint = 0;
-  const side = (i.s || 0) * (Math.cos(p.yaw) * (nx ? 0 : 1) + -Math.sin(p.yaw) * (nx ? 1 : 0)), ny = clamp(p.y + (i.f || 0) * sp * dt, 0, ROOF - .5); let x = p.x, z = p.z; if (nx) z = clamp(z + side * sp * dt, .4, D - .4); else x = clamp(x + side * sp * dt, .4, W - .4);
-  if (w.bodyFree(x, ny, z, HGT[1])) { p.moving = Math.hypot(x - p.x, ny - p.y, z - p.z) / dt; p.x = x; p.z = z; p.y = ny; } else p.moving = 0;
-  if (p.y <= .02 && i.f < 0) { p.rappel = null; p.ground = 1; }
+// Rappelling works on every outside face listed in the map, including the courtyard and the tower.
+const OFF = .55, nrm = f => f.axis === 'x' ? [f.s, 0] : [0, f.s];
+export function rappelSide(p) {
+  return FACADES.findIndex(f => { const u = f.axis === 'x' ? p.z : p.x, out = ((f.axis === 'x' ? p.x : p.z) - f.c) * f.s; if (u < f.a + .4 || u > f.b - .4) return false; return p.y < f.top - .4 ? p.y > f.base - .3 && out > 0 && out < 1.3 : p.y < f.top + .6 && out < 0 && out > -.95; });
 }
-export function rappelAction(w, p) { // enter window or mantle onto roof
-  const [nx, nz] = SIDE[p.rappel.s];
-  if (p.y > ROOF - 1.1) { const x = p.x - nx * 1.2, z = p.z - nz * 1.2; if (w.bodyFree(x, ROOF + .02, z, HGT[1])) { p.rappel = null; startVault(p, x, ROOF + .02, z, .5, .8); return true; } }
-  for (const o of w.openings) { if (!o.ext || o.kind === 'arch') continue; const ax = nx ? 'x' : 'z'; if (o.axis !== ax || Math.abs(o.c - (nx ? p.x : p.z)) > .8) continue; const u = nx ? p.z : p.x; if (Math.abs(u - o.u) > .75 || Math.abs(p.y + .6 - (o.y0 + .5)) > 1.2 || w.panels[o.panel].up) continue; const x = nx ? o.c - nx * .75 : o.u, z = nx ? o.u : o.c - nz * .75; for (const y of [LV[o.lv] + .03, o.y0 + .03]) if (w.bodyFree(x, y, z, HGT[1])) { p.rappel = null; startVault(p, x, y, z, .25, .7); return true; } }
+export function startRappel(w, p) {
+  const k = rappelSide(p); if (k < 0) return false; const f = FACADES[k], roof = p.y > f.top - .4, y = roof ? f.top - .9 : Math.max(p.y, f.base) + .4, x = f.axis === 'x' ? f.c + f.s * OFF : p.x, z = f.axis === 'x' ? p.z : f.c + f.s * OFF; if (!w.bodyFree(x, y, z, HGT[1])) return false;
+  p.rappel = { k }; p.stance = 0; p.lean = 0; p.x = x; p.y = y; p.z = z; p.vx = p.vy = p.vz = 0; return true;
+}
+function moveRappel(w, p, i, dt) {
+  const f = FACADES[p.rappel.k], [nx] = nrm(f), sp = i.sprint ? 3 : 1.9; p.h += (EYE[1] - p.h) * Math.min(1, dt * 8); p.lean += ((i.lean || 0) - p.lean) * Math.min(1, dt * 9); p.sprint = 0;
+  const side = (i.s || 0) * (nx ? -Math.sin(p.yaw) : Math.cos(p.yaw)), ox = p.x, oy = p.y, oz = p.z, ny = clamp(p.y + (i.f || 0) * sp * dt, f.base, f.top - .5), nu = clamp((nx ? p.z : p.x) + side * sp * dt, f.a + .4, f.b - .4);
+  const x = nx ? p.x : nu, z = nx ? nu : p.z; if (w.bodyFree(x, p.y, z, HGT[1])) { p.x = x; p.z = z; } let low = 0; if (w.bodyFree(p.x, ny, p.z, HGT[1])) p.y = ny; else if (ny < p.y) low = 1;
+  p.moving = Math.hypot(p.x - ox, p.y - oy, p.z - oz) / Math.max(dt, 1e-4); p.step += p.moving * dt; if ((p.y <= f.base + .02 || low) && i.f < 0) { p.rappel = null; p.ground = 1; }
+}
+export function rappelAction(w, p) { // swing through a window or mantle onto the roof
+  const f = FACADES[p.rappel.k], [nx, nz] = nrm(f);
+  if (p.y > f.top - 1.1) { const x = p.x - nx * 1.2, z = p.z - nz * 1.2; if (w.bodyFree(x, f.top + .02, z, HGT[1])) { p.rappel = null; startVault(p, x, f.top + .02, z, .5, .8); return 'roof'; } }
+  for (const o of w.openings) { if (!o.ext || o.kind === 'arch' || o.axis !== f.axis || Math.abs(o.c - f.c) > .1) continue; const u = nx ? p.z : p.x; if (Math.abs(u - o.u) > .75 || Math.abs(p.y + .6 - (o.y0 + .5)) > 1.2 || w.panels[o.panel].up) continue; const x = nx ? o.c - nx * .75 : o.u, z = nx ? o.u : o.c - nz * .75; for (const y of [LV[o.lv] + .03, o.y0 + .03]) if (w.bodyFree(x, y, z, HGT[1])) { p.rappel = null; startVault(p, x, y, z, .25, .7); return 'window'; } }
   return false;
 }
 // ------------------------------------------------------------------ navigation grid
-const NC = .5, NX = Math.floor((BOUNDS.x1 - BOUNDS.x0) / NC), NZ = Math.floor((BOUNDS.z1 - BOUNDS.z0) / NC), NN = NX * NZ;
+const NC = .5, NX = Math.floor((BOUNDS.x1 - BOUNDS.x0) / NC), NZ = Math.floor((BOUNDS.z1 - BOUNDS.z0) / NC), NN = NX * NZ, NT = NN * NL;
 export class Nav {
   constructor(w) {
-    this.w = w; this.ok = new Uint8Array(NN * 3); this.soft = new Uint8Array(NN * 3); this.g = new Float64Array(NN * 3); this.from = new Int32Array(NN * 3); this.seen = new Uint32Array(NN * 3); this.tag = 0; this.links = new Map();
-    for (let l = 0; l < 3; l++) for (let j = 0; j < NZ; j++) for (let i = 0; i < NX; i++) {
-      const x = BOUNDS.x0 + (i + .5) * NC, z = BOUNDS.z0 + (j + .5) * NC, y = LV[l]; if (l !== 1 && (x < 0 || x > W || z < 0 || z > D)) continue; const k = l * NN + j * NX + i;
-      if (w.blocked(x - .24, y + .06, z - .24, x + .24, y + 1.7, z + .24, 'nav')) continue; if (!w.blocked(x - .1, y - .15, z - .1, x + .1, y - .02, z + .1)) continue;
-      this.ok[k] = 1; if (w.blocked(x - .24, y + .06, z - .24, x + .24, y + 1.7, z + .24)) this.soft[k] = 1;
-    }
-    const zc = 11.2; for (const s of STAIRS) { const dir = Math.sign(s.hi - s.lo), a = this.near(s.lo - dir * .45, LV[s.lv], zc), b = this.near(s.hi + dir * .45, LV[s.lv + 1], zc); if (a < 0 || b < 0) continue; for (const [m, n] of [[a, b], [b, a]]) { if (!this.links.has(m)) this.links.set(m, []); this.links.get(m).push(n); } }
+    this.w = w; this.ok = new Uint8Array(NT); this.out = new Uint8Array(NT); this.barr = new Int16Array(NT).fill(-1); this.g = new Float64Array(NT); this.from = new Int32Array(NT); this.seen = new Uint32Array(NT); this.tag = 0; this.links = new Map();
+    for (let l = 0; l < NL; l++) for (let j = 0; j < NZ; j++) for (let i = 0; i < NX; i++) { const x = BOUNDS.x0 + (i + .5) * NC, z = BOUNDS.z0 + (j + .5) * NC; if (l !== 1 && !insideXZ(x, z, 7)) continue; this.test(l * NN + j * NX + i, x, z, LV[l]); }
+    for (const o of w.openings) if (o.panel >= 0 && o.kind !== 'win') this.cells(o.axis === 'x' ? o.c - .35 : o.u0, o.axis === 'x' ? o.u0 : o.c - .35, o.axis === 'x' ? o.c + .35 : o.u1, o.axis === 'x' ? o.u1 : o.c + .35, o.lv, k => { this.barr[k] = o.panel; });
+    for (const s of STAIRS) { const dir = Math.sign(s.hi - s.lo), zc = (s.z0 + s.z1) / 2, a = this.near(s.lo - dir * .45, LV[s.lv], zc), b = this.near(s.hi + dir * .45, LV[s.lv + 1], zc); if (a < 0 || b < 0) continue; for (const [m, n] of [[a, b], [b, a]]) { if (!this.links.has(m)) this.links.set(m, []); this.links.get(m).push(n); } }
   }
-  lvl(y) { return y < -1.4 ? 0 : y < 1.8 ? 1 : 2; }
+  test(k, x, z, y) { const w = this.w; this.out[k] = insideXZ(x, z) && y < 6 ? 0 : 1; this.ok[k] = !w.blocked(x - .24, y + .06, z - .24, x + .24, y + 1.7, z + .24, 'nav') && w.blocked(x - .1, y - .15, z - .1, x + .1, y - .02, z + .1) ? 1 : 0; }
+  cells(x0, z0, x1, z1, l, f) { const i0 = Math.max(0, Math.floor((x0 - BOUNDS.x0) / NC)), i1 = Math.min(NX - 1, Math.floor((x1 - BOUNDS.x0) / NC)), j0 = Math.max(0, Math.floor((z0 - BOUNDS.z0) / NC)), j1 = Math.min(NZ - 1, Math.floor((z1 - BOUNDS.z0) / NC)); for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) f(l * NN + j * NX + i, BOUNDS.x0 + (i + .5) * NC, BOUNDS.z0 + (j + .5) * NC); }
+  refresh(o, l) { this.cells(o.x0 - .5, o.z0 - .5, o.x1 + .5, o.z1 + .5, l, (k, x, z) => this.test(k, x, z, LV[l])); }
+  list(x0, z0, x1, z1, l) { const r = []; this.cells(x0, z0, x1 - .01, z1 - .01, l, k => { if (this.ok[k]) r.push(this.pos(k)); }); return r; }
+  lvl(y) { return y < -1.4 ? 0 : y < 1.8 ? 1 : y < 5 ? 2 : 3; }
   pos(k) { const l = Math.floor(k / NN), r = k % NN; return { x: BOUNDS.x0 + (r % NX + .5) * NC, y: LV[l], z: BOUNDS.z0 + (Math.floor(r / NX) + .5) * NC }; }
   near(x, y, z, rad = 6) { const l = this.lvl(y), ci = Math.floor((x - BOUNDS.x0) / NC), cj = Math.floor((z - BOUNDS.z0) / NC); let best = -1, bd = 1e9; for (let r = 0; r <= rad; r++) { for (let j = -r; j <= r; j++) for (let i = -r; i <= r; i++) { if (Math.max(Math.abs(i), Math.abs(j)) !== r) continue; const a = ci + i, b = cj + j; if (a < 0 || b < 0 || a >= NX || b >= NZ) continue; const k = l * NN + b * NX + a; if (!this.ok[k]) continue; const p = this.pos(k), d = Math.hypot(p.x - x, p.z - z); if (d < bd) { bd = d; best = k; } } if (best >= 0) return best; } return best; }
   path(a, b, { softCost = 4, inside = false } = {}) {
@@ -174,10 +192,10 @@ export class Nav {
     const pop = () => { const r = heap[0], k = heap.pop(), f = F.pop(), n = heap.length; if (n) { let i = 0; for (;;) { let c = 2 * i + 1; if (c >= n) break; if (c + 1 < n && F[c + 1] < F[c]) c++; if (F[c] >= f) break; heap[i] = heap[c]; F[i] = F[c]; i = c; } heap[i] = k; F[i] = f; } return r; };
     const hh = k => { const p = this.pos(k); return Math.hypot(p.x - ep.x, p.z - ep.z) + Math.abs(p.y - ep.y) * 1.2; };
     g[s] = 0; seen[s] = tag; from[s] = -1; push(s, hh(s)); let it = 0;
-    while (heap.length && it++ < 30000) {
+    while (heap.length && it++ < 70000) {
       const k = pop(); if (k === e) { const out = []; for (let q = e; q >= 0; q = from[q]) out.push(this.pos(q)); return out.reverse(); }
       const r = k % NN, i = r % NX, j = Math.floor(r / NX), base = k - r, gk = g[k];
-      const go = (n, c) => { if (!this.ok[n]) return; if (this.soft[n]) c += softCost; if (inside) { const p = this.pos(n); if (p.x < 0 || p.x > W || p.z < 0 || p.z > D) c += 40; } const v = gk + c; if (seen[n] === tag && g[n] <= v) return; seen[n] = tag; g[n] = v; from[n] = k; push(n, v + hh(n)); };
+      const go = (n, c) => { if (!this.ok[n]) return; const bp = this.barr[n]; if (bp >= 0 && this.w.panels[bp].up) c += softCost; if (inside && this.out[n]) c += 40; const v = gk + c; if (seen[n] === tag && g[n] <= v) return; seen[n] = tag; g[n] = v; from[n] = k; push(n, v + hh(n)); };
       const L = i > 0, Rr = i < NX - 1, U = j > 0, Dn = j < NZ - 1; if (L) go(base + r - 1, .5); if (Rr) go(base + r + 1, .5); if (U) go(base + r - NX, .5); if (Dn) go(base + r + NX, .5);
       if (L && U && this.ok[base + r - 1] && this.ok[base + r - NX]) go(base + r - NX - 1, .71); if (Rr && U && this.ok[base + r + 1] && this.ok[base + r - NX]) go(base + r - NX + 1, .71); if (L && Dn && this.ok[base + r - 1] && this.ok[base + r + NX]) go(base + r + NX - 1, .71); if (Rr && Dn && this.ok[base + r + 1] && this.ok[base + r + NX]) go(base + r + NX + 1, .71);
       const lk = this.links.get(k); if (lk) for (const n of lk) go(n, 5.5);
